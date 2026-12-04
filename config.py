@@ -303,6 +303,11 @@ class Settings:
     # False = полное доверие агенту: опасные действия выполняются без вопросов.
     confirm_dangerous: bool = False
 
+    # --- Озвучка ----------------------------------------------------------
+    # Потоковая озвучка по фразам: первая фраза звучит, пока синтезируется
+    # следующая. Отключается, если голосовой движок не любит короткие фразы.
+    tts_streaming: bool = True
+
     # --- Аватар -----------------------------------------------------------
     avatar_enabled: bool = False        # показывать аватара поверх окон
     avatar_scale: float = 1.0           # размер персонажа (0.4–2.5)
@@ -313,6 +318,44 @@ class Settings:
     avatar_subtitles: bool = True       # субтитры ответов
     avatar_objects: bool = True         # предметы-эмоции
     avatar_accent: str = ""             # свой цвет, пусто = по состоянию
+
+    # --- Генерация фото и видео -------------------------------------------
+    # Провайдер картинок: pollinations (бесплатно) | openai | openrouter | comfyui | diffusers
+    photo_provider: str = "pollinations"
+    photo_model: str = "flux"
+    photo_width: int = 1024
+    photo_height: int = 1024
+    photo_steps: int = 25
+    photo_cfg: float = 7.0
+    # Провайдер видео: "" (выключено) | fal | replicate | comfyui
+    video_provider: str = ""
+    video_model: str = "wan-2.1"
+    video_width: int = 832
+    video_height: int = 480
+    video_fps: int = 8
+    video_duration: int = 5
+    # ComfyUI — локальный сервер генерации (запускается отдельно).
+    comfyui_url: str = "http://127.0.0.1:8188"
+    # Куда складывать сгенерированные файлы; пусто = models/photos и models/videos.
+    media_output_dir: str = ""
+    # Папка кэша Hugging Face для тяжёлых diffusers-моделей.
+    media_models_dir: str = ""
+
+    # --- Live Vision: непрерывный захват экрана ---------------------------
+    live_vision_enabled: bool = False
+    live_vision_fps: int = 2
+    live_vision_width: int = 640
+
+    # --- Мульти-запуск моделей (LM Studio style) --------------------------
+    multi_model_enabled: bool = False
+    # Сколько llama-server держать в памяти одновременно (с учётом VRAM).
+    multi_model_max: int = 2
+
+    # --- Thinking Modes ---------------------------------------------------
+    # auto = подбирать по запросу; fast | image | deep — ручная фиксация.
+    thinking_mode: str = "auto"
+    # Сколько инструментов подбирать роутером под запрос.
+    tool_router_limit: int = 8
 
     # ------------------------------------------------------------------
     def resolved_base_url(self, provider: str | None = None) -> str:

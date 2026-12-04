@@ -16,12 +16,35 @@ import logging
 import math
 import os
 import random
+import re
 import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QRadialGradient, QTextOption
+from PySide6.QtCore import (
+    QEvent,
+    QPointF,
+    QRectF,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QTextDocument,
+    QTextOption,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -64,6 +87,7 @@ from chat_history import (
 )
 from commands import OfflineCommands
 from config import (
+    BUNDLE_DIR,
     MODELS_DIR,
     OFFLINE_AUDIO_DIR,
     PROVIDERS,
@@ -90,6 +114,71 @@ from speech import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _icon(name: str, size: int = 18, color: str = "#7fe7ff") -> QIcon:
+    """Векторная иконка кнопки.
+
+    Сначала пробуем SVG из assets/svg (в сборке QtSvg может отсутствовать),
+    иначе рисуем ту же геометрию QPainter'ом — иконка есть всегда.
+    """
+    svg_path = BUNDLE_DIR / "assets" / "svg" / f"{name}.svg"
+    if svg_path.exists():
+        icon = QIcon(str(svg_path))
+        if not icon.isNull():
+            return icon
+
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(max(1.2, size / 12))
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    unit = size / 24.0
+
+    def point(x: float, y: float) -> QPointF:
+        return QPointF(x * unit, y * unit)
+
+    if name == "mic":
+        painter.drawRoundedRect(
+            QRectF(9 * unit, 2 * unit, 6 * unit, 12 * unit),
+            3 * unit,
+            3 * unit,
+        )
+        painter.drawArc(
+            QRectF(5 * unit, 6 * unit, 14 * unit, 12 * unit), 180 * 16, 180 * 16
+        )
+        painter.drawLine(point(12, 18), point(12, 21))
+        painter.drawLine(point(8, 21), point(16, 21))
+    elif name == "history":
+        painter.drawEllipse(QRectF(3 * unit, 3 * unit, 18 * unit, 18 * unit))
+        painter.drawLine(point(12, 7), point(12, 12))
+        painter.drawLine(point(12, 12), point(15.5, 14))
+    elif name == "attach":
+        painter.save()
+        painter.translate(size / 2, size / 2)
+        painter.rotate(-45)
+        painter.drawRoundedRect(
+            QRectF(-4 * unit, -9 * unit, 8 * unit, 11 * unit),
+            4 * unit,
+            4 * unit,
+        )
+        painter.drawRoundedRect(
+            QRectF(-4 * unit, -2 * unit, 8 * unit, 11 * unit),
+            4 * unit,
+            4 * unit,
+        )
+        painter.restore()
+    elif name == "send":
+        painter.drawLine(point(4, 12), point(19, 12))
+        painter.drawLine(point(13, 6), point(19, 12))
+        painter.drawLine(point(13, 18), point(19, 12))
+    painter.end()
+    return QIcon(pixmap)
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +314,20 @@ QPushButton#AccentButton {
     color: #e6fbff;
 }
 QPushButton#AccentButton:hover { background-color: rgba(0, 200, 240, 110); }
+QPushButton#ModeButton {
+    padding: 4px 12px;
+    border: 1px solid #16465e;
+    border-radius: 12px;
+    background-color: #08151f;
+    color: #7fa8b8;
+    font-weight: 600;
+    font-size: 10px;
+}
+QPushButton#ModeButton:checked {
+    background-color: #0f3446;
+    border-color: #20b8d8;
+    color: #7fe7ff;
+}
 QPushButton#WinButton {
     border: none;
     background: transparent;
@@ -300,6 +403,85 @@ QScrollBar::handle:vertical { background: #1b5f78; border-radius: 4px; min-heigh
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
 QMessageBox { background-color: #07131f; }
 """
+
+
+# ---------------------------------------------------------------------------
+# Лёгкий markdown для ленты чата
+# ---------------------------------------------------------------------------
+
+_MD_FENCE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
+_MD_CODE = re.compile(r"`([^`]+)`")
+_MD_BOLD = re.compile(r"\*\*([^*]+)\*\*")
+_MD_ITALIC = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_CODE_STYLE = (
+    "background:#0a2233;border:1px solid #16465e;border-radius:3px;"
+    "padding:0 3px;font-family:Consolas,monospace;"
+)
+
+
+def _md_inline(text: str) -> str:
+    """Экранирует HTML и применяет строчный markdown."""
+    out = html.escape(text)
+    out = _MD_CODE.sub(rf'<span style="{_CODE_STYLE}">\1</span>', out)
+    out = _MD_BOLD.sub(r"<b>\1</b>", out)
+    out = _MD_ITALIC.sub(r"<i>\1</i>", out)
+    out = _MD_LINK.sub(r'<a href="\2">\1</a>', out)
+    return out
+
+
+def _md_to_html(text: str) -> str:
+    """Минимальный markdown → HTML: код, списки, заголовки, выделение.
+
+    Полноценный парсер здесь не нужен: ответы модели короткие, а тянуть
+    зависимость ради ленты чата — лишний вес в EXE.
+    """
+    blocks: list[str] = []
+
+    def stash(match: re.Match[str]) -> str:
+        code = match.group(2).rstrip("\n")
+        blocks.append(
+            '<pre style="background:#0a1c29;border:1px solid #16465e;'
+            'border-radius:5px;padding:6px;margin:4px 0;'
+            'white-space:pre-wrap;overflow-wrap:break-word;word-break:break-word;'
+            'font-family:Consolas,monospace;font-size:11px;color:#cfe9f5;">'
+            f"{html.escape(code)}</pre>"
+        )
+        return f"\x00{len(blocks) - 1}\x00"
+
+    body = _MD_FENCE.sub(stash, text or "")
+    parts: list[str] = []
+    for raw in body.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            parts.append("<div>&nbsp;</div>")
+            continue
+        if stripped.startswith("### "):
+            parts.append(
+                f'<div style="color:#7fe7ff;font-weight:600;">'
+                f"{_md_inline(stripped[4:])}</div>"
+            )
+        elif stripped.startswith("## "):
+            parts.append(
+                f'<div style="color:#7fe7ff;font-weight:700;font-size:12px;">'
+                f"{_md_inline(stripped[3:])}</div>"
+            )
+        elif stripped.startswith("# "):
+            parts.append(
+                f'<div style="color:#7fe7ff;font-weight:700;font-size:13px;">'
+                f"{_md_inline(stripped[2:])}</div>"
+            )
+        elif stripped.startswith(("- ", "* ", "• ")):
+            parts.append(
+                f'<div style="margin-left:10px;">• {_md_inline(stripped[2:])}</div>'
+            )
+        else:
+            parts.append(f"<div>{_md_inline(line)}</div>")
+    result = "".join(parts)
+    for index, block in enumerate(blocks):
+        result = result.replace(f"\x00{index}\x00", block)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -817,6 +999,7 @@ class SettingsDialog(QDialog):
             (self._build_assistant_tab, "Ассистент"),
             (self._build_model_tab, "Модель ИИ"),
             (self._build_local_tab, "Локальные модели"),
+            (self._build_media_tab, "Генерация медиа"),
             (self._build_voice_tab, "Голос"),
             (self._build_stt_tab, "Распознавание"),
             (self._build_avatar_tab, "Аватар"),
@@ -1209,6 +1392,17 @@ class SettingsDialog(QDialog):
         self.local_port_spin.setValue(int(self.settings.local_port or 8077))
         run_form.addRow("Порт сервера", self.local_port_spin)
 
+        # CPU/GPU: сколько слоёв модели отдать на видеокарту.
+        self.local_gpu_spin = QSpinBox()
+        self.local_gpu_spin.setRange(-1, 200)
+        self.local_gpu_spin.setValue(int(self.settings.local_gpu_layers))
+        self.local_gpu_spin.setSpecialValueText("авто")
+        self.local_gpu_spin.setToolTip(
+            "-1 — подобрать автоматически, 0 — только CPU, "
+            "больше — число слоёв на GPU"
+        )
+        run_form.addRow("Слоёв на GPU", self.local_gpu_spin)
+
         self.local_autostart_check = QCheckBox(
             "Запускать локальный сервер вместе с Джарвисом"
         )
@@ -1255,6 +1449,207 @@ class SettingsDialog(QDialog):
         self.local_files_ready.connect(self._repo_files_ready)
         QTimer.singleShot(120, self._refresh_local_hw)
         return page
+
+    # ------------------------------------------------------------------
+    def _build_media_tab(self) -> QWidget:
+        """Вкладка генерации фото/видео, live vision и мульти-моделей."""
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(10)
+
+        # --- Изображения ------------------------------------------------
+        photo_group = QGroupBox("Изображения")
+        photo_form = QFormLayout(photo_group)
+        photo_form.setSpacing(8)
+        self.photo_provider_combo = QComboBox()
+        for label, value in (
+            ("Pollinations (бесплатно)", "pollinations"),
+            ("OpenAI (DALL·E)", "openai"),
+            ("OpenRouter", "openrouter"),
+            ("ComfyUI (локально)", "comfyui"),
+            ("Diffusers (локально)", "diffusers"),
+        ):
+            self.photo_provider_combo.addItem(label, value)
+        index = self.photo_provider_combo.findData(self.settings.photo_provider)
+        self.photo_provider_combo.setCurrentIndex(max(0, index))
+        photo_form.addRow("Провайдер", self.photo_provider_combo)
+
+        self.photo_model_edit = QLineEdit(self.settings.photo_model)
+        self.photo_model_edit.setPlaceholderText("flux / dall-e-3 / модель ComfyUI")
+        photo_form.addRow("Модель", self.photo_model_edit)
+
+        size_row = QHBoxLayout()
+        self.photo_width_spin = QSpinBox()
+        self.photo_width_spin.setRange(256, 2048)
+        self.photo_width_spin.setSingleStep(64)
+        self.photo_width_spin.setValue(int(self.settings.photo_width or 1024))
+        self.photo_height_spin = QSpinBox()
+        self.photo_height_spin.setRange(256, 2048)
+        self.photo_height_spin.setSingleStep(64)
+        self.photo_height_spin.setValue(int(self.settings.photo_height or 1024))
+        size_row.addWidget(self.photo_width_spin)
+        size_row.addWidget(QLabel("x"))
+        size_row.addWidget(self.photo_height_spin)
+        size_row.addStretch(1)
+        photo_form.addRow("Размер", size_row)
+
+        self.photo_steps_spin = QSpinBox()
+        self.photo_steps_spin.setRange(1, 100)
+        self.photo_steps_spin.setValue(int(self.settings.photo_steps or 25))
+        photo_form.addRow("Шагов (локально)", self.photo_steps_spin)
+        self.photo_cfg_spin = QDoubleSpinBox()
+        self.photo_cfg_spin.setRange(1.0, 20.0)
+        self.photo_cfg_spin.setSingleStep(0.5)
+        self.photo_cfg_spin.setValue(float(self.settings.photo_cfg or 7.0))
+        photo_form.addRow("CFG", self.photo_cfg_spin)
+        outer.addWidget(photo_group)
+
+        # --- Видео ------------------------------------------------------
+        video_group = QGroupBox("Видео")
+        video_form = QFormLayout(video_group)
+        video_form.setSpacing(8)
+        self.video_provider_combo = QComboBox()
+        for label, value in (
+            ("Выключено", ""),
+            ("fal.ai", "fal"),
+            ("Replicate", "replicate"),
+            ("ComfyUI (локально)", "comfyui"),
+        ):
+            self.video_provider_combo.addItem(label, value)
+        index = self.video_provider_combo.findData(self.settings.video_provider)
+        self.video_provider_combo.setCurrentIndex(max(0, index))
+        video_form.addRow("Провайдер", self.video_provider_combo)
+        self.video_model_edit = QLineEdit(self.settings.video_model)
+        self.video_model_edit.setPlaceholderText("wan-2.1 / kling / модель ComfyUI")
+        video_form.addRow("Модель", self.video_model_edit)
+
+        video_size_row = QHBoxLayout()
+        self.video_width_spin = QSpinBox()
+        self.video_width_spin.setRange(256, 1920)
+        self.video_width_spin.setSingleStep(64)
+        self.video_width_spin.setValue(int(self.settings.video_width or 832))
+        self.video_height_spin = QSpinBox()
+        self.video_height_spin.setRange(256, 1920)
+        self.video_height_spin.setSingleStep(64)
+        self.video_height_spin.setValue(int(self.settings.video_height or 480))
+        video_size_row.addWidget(self.video_width_spin)
+        video_size_row.addWidget(QLabel("x"))
+        video_size_row.addWidget(self.video_height_spin)
+        video_size_row.addStretch(1)
+        video_form.addRow("Размер", video_size_row)
+
+        video_meta_row = QHBoxLayout()
+        self.video_fps_spin = QSpinBox()
+        self.video_fps_spin.setRange(1, 60)
+        self.video_fps_spin.setValue(int(self.settings.video_fps or 8))
+        self.video_duration_spin = QSpinBox()
+        self.video_duration_spin.setRange(1, 60)
+        self.video_duration_spin.setSuffix(" с")
+        self.video_duration_spin.setValue(int(self.settings.video_duration or 5))
+        video_meta_row.addWidget(self.video_fps_spin)
+        video_meta_row.addWidget(QLabel("fps ·"))
+        video_meta_row.addWidget(self.video_duration_spin)
+        video_meta_row.addStretch(1)
+        video_form.addRow("Кадры", video_meta_row)
+
+        self.comfy_url_edit = QLineEdit(self.settings.comfyui_url)
+        video_form.addRow("ComfyUI URL", self.comfy_url_edit)
+        outer.addWidget(video_group)
+
+        # --- Папки ------------------------------------------------------
+        dirs_group = QGroupBox("Папки")
+        dirs_form = QFormLayout(dirs_group)
+        dirs_form.setSpacing(8)
+        self.media_out_edit = QLineEdit(self.settings.media_output_dir)
+        self.media_out_edit.setPlaceholderText("по умолчанию: models/photos, models/videos")
+        out_browse = QPushButton("Обзор...")
+        out_browse.clicked.connect(
+            lambda: self._browse_dir_into(self.media_out_edit)
+        )
+        out_row = QHBoxLayout()
+        out_row.addWidget(self.media_out_edit, 1)
+        out_row.addWidget(out_browse)
+        dirs_form.addRow("Куда сохранять", out_row)
+
+        self.media_models_edit = QLineEdit(self.settings.media_models_dir)
+        self.media_models_edit.setPlaceholderText("по умолчанию: models/media")
+        models_browse = QPushButton("Обзор...")
+        models_browse.clicked.connect(
+            lambda: self._browse_dir_into(self.media_models_edit)
+        )
+        models_row = QHBoxLayout()
+        models_row.addWidget(self.media_models_edit, 1)
+        models_row.addWidget(models_browse)
+        dirs_form.addRow("Модели фото/видео", models_row)
+        outer.addWidget(dirs_group)
+
+        # --- Live Vision ------------------------------------------------
+        vision_group = QGroupBox("Live Vision (понимание экрана)")
+        vision_form = QFormLayout(vision_group)
+        vision_form.setSpacing(8)
+        self.live_vision_check = QCheckBox(
+            "Постоянно снимать экран для вопросов «что на экране»"
+        )
+        self.live_vision_check.setChecked(bool(self.settings.live_vision_enabled))
+        vision_form.addRow("", self.live_vision_check)
+        vision_meta = QHBoxLayout()
+        self.live_fps_spin = QSpinBox()
+        self.live_fps_spin.setRange(1, 10)
+        self.live_fps_spin.setValue(int(self.settings.live_vision_fps or 2))
+        self.live_width_spin = QSpinBox()
+        self.live_width_spin.setRange(320, 1920)
+        self.live_width_spin.setSingleStep(64)
+        self.live_width_spin.setValue(int(self.settings.live_vision_width or 640))
+        vision_meta.addWidget(self.live_fps_spin)
+        vision_meta.addWidget(QLabel("кадр/с · ширина"))
+        vision_meta.addWidget(self.live_width_spin)
+        vision_meta.addStretch(1)
+        vision_form.addRow("Частота", vision_meta)
+        outer.addWidget(vision_group)
+
+        # --- Производительность ----------------------------------------
+        perf_group = QGroupBox("Производительность и режим размышления")
+        perf_form = QFormLayout(perf_group)
+        perf_form.setSpacing(8)
+        self.thinking_combo = QComboBox()
+        for label, value in (
+            ("Авто", "auto"),
+            ("Быстро", "fast"),
+            ("Изображение", "image"),
+            ("Глубоко", "deep"),
+        ):
+            self.thinking_combo.addItem(label, value)
+        index = self.thinking_combo.findData(self.settings.thinking_mode)
+        self.thinking_combo.setCurrentIndex(max(0, index))
+        perf_form.addRow("Режим", self.thinking_combo)
+
+        self.router_limit_spin = QSpinBox()
+        self.router_limit_spin.setRange(4, 32)
+        self.router_limit_spin.setValue(int(self.settings.tool_router_limit or 8))
+        self.router_limit_spin.setToolTip(
+            "Сколько инструментов роутер отдаёт модели под запрос"
+        )
+        perf_form.addRow("Инструментов в контексте", self.router_limit_spin)
+
+        self.multi_model_check = QCheckBox(
+            "Держать несколько локальных моделей одновременно"
+        )
+        self.multi_model_check.setChecked(bool(self.settings.multi_model_enabled))
+        perf_form.addRow("", self.multi_model_check)
+        self.multi_max_spin = QSpinBox()
+        self.multi_max_spin.setRange(1, 6)
+        self.multi_max_spin.setValue(int(self.settings.multi_model_max or 2))
+        perf_form.addRow("Максимум моделей", self.multi_max_spin)
+        outer.addWidget(perf_group)
+
+        outer.addStretch(1)
+        return page
+
+    def _browse_dir_into(self, edit: QLineEdit) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Выберите папку")
+        if path:
+            edit.setText(path)
 
     # ------------------------------------------------------------------
     def _show_howto(self, title: str, text: str) -> None:
@@ -1633,10 +2028,35 @@ class SettingsDialog(QDialog):
             f"{message}{vision}. Модель выбрана основной — можно выключать интернет."
         )
 
+    def _collect_media(self, settings: Settings) -> None:
+        settings.photo_provider = self.photo_provider_combo.currentData() or "pollinations"
+        settings.photo_model = self.photo_model_edit.text().strip() or "flux"
+        settings.photo_width = int(self.photo_width_spin.value())
+        settings.photo_height = int(self.photo_height_spin.value())
+        settings.photo_steps = int(self.photo_steps_spin.value())
+        settings.photo_cfg = float(self.photo_cfg_spin.value())
+        settings.video_provider = self.video_provider_combo.currentData() or ""
+        settings.video_model = self.video_model_edit.text().strip() or "wan-2.1"
+        settings.video_width = int(self.video_width_spin.value())
+        settings.video_height = int(self.video_height_spin.value())
+        settings.video_fps = int(self.video_fps_spin.value())
+        settings.video_duration = int(self.video_duration_spin.value())
+        settings.comfyui_url = self.comfy_url_edit.text().strip() or "http://127.0.0.1:8188"
+        settings.media_output_dir = self.media_out_edit.text().strip()
+        settings.media_models_dir = self.media_models_edit.text().strip()
+        settings.live_vision_enabled = self.live_vision_check.isChecked()
+        settings.live_vision_fps = int(self.live_fps_spin.value())
+        settings.live_vision_width = int(self.live_width_spin.value())
+        settings.thinking_mode = self.thinking_combo.currentData() or "auto"
+        settings.tool_router_limit = int(self.router_limit_spin.value())
+        settings.multi_model_enabled = self.multi_model_check.isChecked()
+        settings.multi_model_max = int(self.multi_max_spin.value())
+
     def _collect_local(self, settings: Settings) -> None:
         settings.local_threads = int(self.local_threads_spin.value())
         settings.local_ctx = int(self.local_ctx_spin.value())
         settings.local_port = int(self.local_port_spin.value())
+        settings.local_gpu_layers = int(self.local_gpu_spin.value())
         settings.local_autostart = self.local_autostart_check.isChecked()
         settings.local_model_path = self.local_path_edit.text().strip()
         settings.local_uncensored_only = self.local_uncensored_check.isChecked()
@@ -2424,6 +2844,9 @@ class SettingsDialog(QDialog):
         # --- локальные модели ---
         self._collect_local(settings)
 
+        # --- генерация медиа, vision, режимы ---
+        self._collect_media(settings)
+
         # --- озвучка размышлений и ускорение голоса ---
         settings.speak_reasoning = self.speak_reasoning_check.isChecked()
         settings.voice_cache = self.voice_cache_check.isChecked()
@@ -2689,6 +3112,8 @@ class MainWindow(QMainWindow):
         root = QWidget()
         root.setObjectName("Root")
         self.setCentralWidget(root)
+        # Файлы можно перетащить в окно — они станут вложениями.
+        self.setAcceptDrops(True)
 
         outer = QVBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -2758,7 +3183,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._info_row("Озвучка", "tts_value"))
         layout.addSpacing(12)
 
-        self.listen_button = QPushButton("🎙  Слушать")
+        self.listen_button = QPushButton("  Слушать")
+        self.listen_button.setIcon(_icon("mic"))
         self.listen_button.setObjectName("AccentButton")
         self.listen_button.clicked.connect(self._safe(self._toggle_listen))
         layout.addWidget(self.listen_button)
@@ -2771,7 +3197,8 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self._safe(self._stop_speaking))
         layout.addWidget(self.stop_button)
 
-        self.history_button = QPushButton("📜  История")
+        self.history_button = QPushButton("  История")
+        self.history_button.setIcon(_icon("history"))
         self.history_button.clicked.connect(self._safe(self._open_history))
         layout.addWidget(self.history_button)
 
@@ -2823,16 +3250,88 @@ class MainWindow(QMainWindow):
         self.transcript_label.setMinimumHeight(34)
         layout.addWidget(self.transcript_label)
 
+        # Режимы поля ввода: обычный чат или генерация медиа.
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        self.mode_buttons: dict[str, QPushButton] = {}
+        for mode_key, mode_label in (
+            ("chat", "Чат"),
+            ("photo", "Фото"),
+            ("video", "Видео"),
+        ):
+            button = QPushButton(mode_label)
+            button.setCheckable(True)
+            button.setObjectName("ModeButton")
+            button.clicked.connect(
+                self._safe(lambda _checked=False, key=mode_key: self._set_mode(key))
+            )
+            mode_row.addWidget(button)
+            self.mode_buttons[mode_key] = button
+        mode_row.addStretch(1)
+        self.mode_hint = QLabel("")
+        self.mode_hint.setObjectName("HintLabel")
+        mode_row.addWidget(self.mode_hint)
+        layout.addLayout(mode_row)
+        self._mode = "chat"
+        self.mode_buttons["chat"].setChecked(True)
+
+        # Параметры генерации: формат кадра и длительность видео.
+        self.gen_row = QWidget()
+        gen_layout = QHBoxLayout(self.gen_row)
+        gen_layout.setContentsMargins(0, 0, 0, 0)
+        gen_layout.setSpacing(6)
+        gen_layout.addWidget(QLabel("Формат:"))
+        self.aspect_combo = QComboBox()
+        for aspect_label, aspect_size in (
+            ("1:1", (1024, 1024)),
+            ("16:9", (1280, 720)),
+            ("9:16", (720, 1280)),
+            ("4:3", (1152, 864)),
+        ):
+            self.aspect_combo.addItem(aspect_label, aspect_size)
+        gen_layout.addWidget(self.aspect_combo)
+        self.duration_label = QLabel("Длительность:")
+        gen_layout.addWidget(self.duration_label)
+        self.duration_spin = QSpinBox()
+        self.duration_spin.setRange(2, 20)
+        self.duration_spin.setValue(int(getattr(self.settings, "video_duration", 5) or 5))
+        self.duration_spin.setSuffix(" с")
+        gen_layout.addWidget(self.duration_spin)
+        gen_layout.addStretch(1)
+        self.gen_row.hide()
+        layout.addWidget(self.gen_row)
+
         input_row = QHBoxLayout()
         input_row.setSpacing(8)
         self.input_edit = QLineEdit()
         self.input_edit.setPlaceholderText("Введите команду, сэр...")
+        # Минимальная высота: при сжатии окна поле ввода не исчезает.
+        self.input_edit.setMinimumHeight(34)
         self.input_edit.returnPressed.connect(self._safe(self._on_input_submitted))
+        self.input_edit.installEventFilter(self)
+        self.attach_button = QPushButton()
+        self.attach_button.setIcon(_icon("attach"))
+        self.attach_button.setFixedWidth(38)
+        self.attach_button.setMinimumHeight(34)
+        self.attach_button.setToolTip("Прикрепить файл (Ctrl+V тоже работает)")
+        self.attach_button.clicked.connect(self._safe(self._pick_attachments))
         send_button = QPushButton("Отправить")
+        send_button.setIcon(_icon("send"))
+        send_button.setMinimumHeight(34)
         send_button.clicked.connect(self._safe(self._on_input_submitted))
+        input_row.addWidget(self.attach_button)
         input_row.addWidget(self.input_edit, 1)
         input_row.addWidget(send_button)
         layout.addLayout(input_row)
+
+        # Чипы вложений: видны только когда что-то прикреплено.
+        self.attach_bar = QWidget()
+        self.attach_layout = QHBoxLayout(self.attach_bar)
+        self.attach_layout.setContentsMargins(0, 0, 0, 0)
+        self.attach_layout.setSpacing(6)
+        self.attach_bar.hide()
+        layout.addWidget(self.attach_bar)
+        self._attachments: list[str] = []
         return panel
 
     def _build_right_panel(self) -> QWidget:
@@ -2860,9 +3359,11 @@ class MainWindow(QMainWindow):
         header.addWidget(self.focus_button)
         layout.addLayout(header)
 
-        self.log_view = QTextEdit()
+        # QTextBrowser, а не QTextEdit: нужны кликабельные ссылки на
+        # сгенерированные файлы и видео прямо из ленты.
+        self.log_view = QTextBrowser()
         self.log_view.setObjectName("LogView")
-        self.log_view.setReadOnly(True)
+        self.log_view.setOpenExternalLinks(True)
         self.log_view.setFont(QFont("Segoe UI", 9))
         self.log_view.setMinimumHeight(150)
         # Перенос по границе виджета: ни текст, ни код не выходят за рамки.
@@ -3117,12 +3618,17 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Обработка текста
     # ------------------------------------------------------------------
-    def _handle_text(self, text: str) -> None:
+    def _handle_text(self, text: str, attachments: list[str] | None = None) -> None:
         text = (text or "").strip()
         if not text:
             return
+        attachments = [str(p) for p in (attachments or []) if str(p).strip()]
         self._manual_listen = False
-        self._log("Вы", text)
+        shown = text
+        if attachments:
+            names = ", ".join(Path(p).name for p in attachments)
+            shown = f"{text}\n[вложение] {names}"
+        self._log("Вы", shown)
         self.transcript_label.setText(text)
 
         # «Стоп» / «отбой» — прекращаем всё: речь, задачу, прослушивание.
@@ -3151,7 +3657,7 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(1800, self._end_oneshot)
             return
 
-        self._ask_ai(text)
+        self._ask_ai(text, attachments)
 
     def _handle_stop(self) -> None:
         """«Имя, стоп»: обрываем речь, отменяем задачу и выходим из сессии."""
@@ -3167,7 +3673,7 @@ class MainWindow(QMainWindow):
         else:
             self._on_session_end("stop")
 
-    def _ask_ai(self, text: str) -> None:
+    def _ask_ai(self, text: str, attachments: list[str] | None = None) -> None:
         if self.ai is None:
             self._log("Ошибка", "LLM не настроен. Откройте настройки и выберите провайдера.")
             self._speak("Модель не настроена, сэр. Откройте настройки.")
@@ -3192,7 +3698,7 @@ class MainWindow(QMainWindow):
 
         def worker() -> None:
             try:
-                answer = self.ai.ask(text)
+                answer = self.ai.ask(text, attachments=attachments)
             except Exception as exc:
                 log.exception("AI request failed")
                 self.sig_ai_error.emit(str(exc))
@@ -3434,6 +3940,7 @@ class MainWindow(QMainWindow):
                 self._listener.resume()
             return
         self._log(self.settings.assistant_name, answer)
+        self._append_model_badge()
         self.transcript_label.setText(answer[:220])
         self._flash("happy", 1200)
         self._speak(answer)
@@ -3450,7 +3957,12 @@ class MainWindow(QMainWindow):
         self._speak("Не удалось получить ответ от модели, сэр. Проверьте подключение и ключ.")
 
     def _on_tool_event(self, message: str) -> None:
-        self._log("Агент", message)
+        if message.startswith("Инструмент: "):
+            self._append_step_card(message[len("Инструмент: "):], "call")
+        elif message.startswith("Результат "):
+            self._append_step_card(message[len("Результат "):], "result")
+        else:
+            self._log("Агент", message)
         # Аватар печатает на клавиатуре, когда агент пишет код.
         coding_tools = ("write_file", "edit_file", "write_and_run_script")
         if self.avatar is not None:
@@ -3689,8 +4201,177 @@ class MainWindow(QMainWindow):
     def _on_input_submitted(self) -> None:
         text = self.input_edit.text().strip()
         self.input_edit.clear()
-        if text:
-            self._handle_text(text)
+        if not text:
+            return
+        attachments = list(self._attachments)
+        self._attachments.clear()
+        self._refresh_attachments()
+        mode = getattr(self, "_mode", "chat")
+        if mode in ("photo", "video"):
+            self._generate_media(text, mode)
+        else:
+            self._handle_text(text, attachments)
+
+    # ------------------------------------------------------------------
+    # Вложения: скрепка, Ctrl+V, drag&drop
+    # ------------------------------------------------------------------
+    def _add_attachments(self, paths: list[str]) -> None:
+        for raw in paths:
+            path = str(raw or "").strip()
+            if not path or path in self._attachments:
+                continue
+            if not Path(path).exists():
+                continue
+            self._attachments.append(path)
+        self._refresh_attachments()
+
+    def _remove_attachment(self, path: str) -> None:
+        if path in self._attachments:
+            self._attachments.remove(path)
+        self._refresh_attachments()
+
+    def _refresh_attachments(self) -> None:
+        while self.attach_layout.count():
+            item = self.attach_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        for path in self._attachments:
+            chip = QPushButton(f" {Path(path).name}  ✕")
+            chip.setIcon(_icon("attach"))
+            chip.setObjectName("ModeButton")
+            chip.setToolTip(path)
+            chip.clicked.connect(
+                self._safe(lambda _checked=False, p=path: self._remove_attachment(p))
+            )
+            self.attach_layout.addWidget(chip)
+        self.attach_layout.addStretch(1)
+        self.attach_bar.setVisible(bool(self._attachments))
+
+    def _pick_attachments(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Прикрепить файлы", str(Path.home()), "Все файлы (*)"
+        )
+        if paths:
+            self._add_attachments(paths)
+
+    def _save_clipboard_image(self, image: QImage) -> str:
+        """Сохраняет картинку из буфера во временный файл и возвращает путь."""
+        try:
+            folder = Path("data") / "attachments"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"paste_{int(time.time() * 1000)}.png"
+            if image.save(str(path), "PNG"):
+                return str(path)
+        except Exception:
+            log.exception("clipboard image save failed")
+        return ""
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        """Ctrl+V с картинкой или файлами из проводника — вложение, не текст."""
+        if obj is getattr(self, "input_edit", None):
+            if (
+                event.type() == QEvent.KeyPress
+                and event.key() == Qt.Key_V
+                and event.modifiers() & Qt.ControlModifier
+            ):
+                clipboard = QApplication.clipboard()
+                image = clipboard.image()
+                if not image.isNull():
+                    saved = self._save_clipboard_image(image)
+                    if saved:
+                        self._add_attachments([saved])
+                        return True
+                mime = clipboard.mimeData()
+                if mime is not None and mime.hasUrls():
+                    local = [
+                        url.toLocalFile()
+                        for url in mime.urls()
+                        if url.isLocalFile()
+                    ]
+                    if local:
+                        self._add_attachments(local)
+                        return True
+        return super().eventFilter(obj, event)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime.hasUrls():
+            paths = [
+                url.toLocalFile() for url in mime.urls() if url.isLocalFile()
+            ]
+            if paths:
+                self._add_attachments(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    # ------------------------------------------------------------------
+    # Генерация медиа из поля ввода
+    # ------------------------------------------------------------------
+    def _set_mode(self, mode: str) -> None:
+        """Переключает поле ввода между чатом, фото и видео."""
+        if mode not in self.mode_buttons:
+            return
+        self._mode = mode
+        for key, button in self.mode_buttons.items():
+            button.setChecked(key == mode)
+        self.gen_row.setVisible(mode != "chat")
+        self.duration_label.setVisible(mode == "video")
+        self.duration_spin.setVisible(mode == "video")
+        self.input_edit.setPlaceholderText(
+            {
+                "chat": "Введите команду, сэр...",
+                "photo": "Опишите изображение, сэр...",
+                "video": "Опишите видео, сэр...",
+            }[mode]
+        )
+        self.mode_hint.setText(
+            {
+                "chat": "",
+                "photo": "генерация изображения",
+                "video": "генерация видео",
+            }[mode]
+        )
+
+    def _generate_media(self, prompt: str, kind: str) -> None:
+        """Прямой вызов генератора без круга через LLM."""
+        if self._busy:
+            self._speak("Я ещё выполняю предыдущую задачу, сэр.")
+            return
+        self._log("Вы", prompt)
+        self.transcript_label.setText(prompt)
+        self._busy = True
+        self._ignore_answer = False
+        self.sphere.set_state("working")
+        self.state_label.setText("ГЕНЕРИРУЮ")
+        self._set_status("Генерация изображения..." if kind == "photo" else "Генерация видео...")
+        self._activity_timer.start()
+
+        if kind == "photo":
+            size = self.aspect_combo.currentData() or (1024, 1024)
+            tool_name = "generate_photo"
+            args = {"prompt": prompt, "width": size[0], "height": size[1]}
+        else:
+            tool_name = "generate_video"
+            args = {"prompt": prompt, "duration": self.duration_spin.value()}
+
+        def worker() -> None:
+            try:
+                result = self.tools.execute(tool_name, args)
+            except Exception as exc:
+                log.exception("media generation failed")
+                self.sig_ai_error.emit(str(exc))
+            else:
+                self.sig_ai_result.emit(str(result))
+
+        threading.Thread(target=worker, daemon=True, name="MediaWorker").start()
 
     def _toggle_listen(self) -> None:
         if self.no_audio:
@@ -3791,13 +4472,17 @@ class MainWindow(QMainWindow):
         }
         color = colors.get(author, "#9fd8ea")
         safe_author = html.escape(author)
-        safe_text = html.escape(text)
-        # pre-wrap: перенос по границе блока + сохранение переносов/отступов.
+        if author in (self.settings.assistant_name, "Джарвис"):
+            body = _md_to_html(text)
+            style = "overflow-wrap:break-word;word-break:break-word;"
+        else:
+            body = html.escape(text)
+            # pre-wrap: перенос по границе блока + сохранение переносов.
+            style = "white-space:pre-wrap;overflow-wrap:break-word;word-break:break-word;"
         self.log_view.append(
-            f'<div style="margin-bottom:6px;white-space:pre-wrap;'
-            f'overflow-wrap:break-word;word-break:break-word;">'
+            f'<div style="margin-bottom:6px;{style}">'
             f'<span style="color:{color};font-weight:600;">{safe_author}:</span> '
-            f'<span style="color:#cfe9f5;">{safe_text}</span></div>'
+            f'<span style="color:#cfe9f5;">{body}</span></div>'
         )
         bar = self.log_view.verticalScrollBar()
         bar.setValue(bar.maximum())
@@ -3806,6 +4491,9 @@ class MainWindow(QMainWindow):
     def _on_artifact(self, data: object) -> None:
         """Карточка созданного/изменённого файла — как в Claude Code."""
         if not isinstance(data, dict):
+            return
+        if str(data.get("action") or "") == "media":
+            self._append_media_card(data)
             return
         action = str(data.get("action") or "update")
         path = str(data.get("path") or "")
@@ -3855,7 +4543,7 @@ class MainWindow(QMainWindow):
             f'border:1px solid {badge_color}55;border-left:3px solid {badge_color};'
             f'border-radius:6px;background:#0b1b26;">'
             f'<div style="color:{badge_color};font-weight:600;">'
-            f'📄 {title} <span style="color:#8fa8b8;font-weight:400;">'
+            f'{title} <span style="color:#8fa8b8;font-weight:400;">'
             f'({language or "text"})</span></div>'
             f'<div style="color:#cfe9f5;font-family:Consolas,monospace;'
             f'white-space:pre-wrap;overflow-wrap:break-word;word-break:break-all;">'
@@ -3863,6 +4551,141 @@ class MainWindow(QMainWindow):
             f'<div style="color:#8fa8b8;margin-bottom:6px;">{stat}</div>'
             f'<div style="font-family:Consolas,monospace;font-size:11px;">'
             f'{"".join(rows)}</div></div>'
+        )
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    # ------------------------------------------------------------------
+    def _append_model_badge(self) -> None:
+        """Плашка под ответом: какая модель и в каком режиме отвечала."""
+        if self.ai is None:
+            return
+        try:
+            model = str(self.ai.provider.model or "")
+        except Exception:
+            return
+        mode = str(getattr(self.ai, "last_mode", "") or "")
+        labels = {"fast": "быстро", "image": "изображение", "deep": "глубоко"}
+        parts = [p for p in (model, labels.get(mode, mode)) if p]
+        if not parts:
+            return
+        text = html.escape(" · ".join(parts))
+        self.log_view.append(
+            f'<div style="margin:-2px 0 8px 4px;">'
+            f'<span style="color:#5f8fa3;font-size:10px;border:1px solid #16465e;'
+            f'border-radius:8px;padding:1px 6px;">{text}</span></div>'
+        )
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    # ------------------------------------------------------------------
+    def _append_media_card(self, data: dict) -> None:
+        """Карточка сгенерированного фото/видео прямо в ленте чата."""
+        kind = str(data.get("kind") or "photo")
+        path = str(data.get("path") or "")
+        url = str(data.get("url") or "")
+        provider = str(data.get("provider") or "")
+        model = str(data.get("model") or "")
+        prompt = str(data.get("prompt") or "")
+        width = int(data.get("width") or 0)
+        height = int(data.get("height") or 0)
+
+        subtitle = " · ".join(x for x in (provider, model) if x)
+        if width and height:
+            subtitle = f"{subtitle} · {width}x{height}" if subtitle else f"{width}x{height}"
+        caption = (
+            f'<div style="color:#8fa8b8;font-size:10px;margin-top:4px;">'
+            f"{html.escape(subtitle)}</div>"
+            if subtitle
+            else ""
+        )
+        prompt_html = (
+            f'<div style="color:#9fd8ea;font-size:10px;margin-top:2px;">'
+            f"{html.escape(prompt)}</div>"
+            if prompt
+            else ""
+        )
+
+        preview = ""
+        link = ""
+        if path:
+            link = (
+                f'<div style="margin-top:4px;"><a href="'
+                f'{html.escape(QUrl.fromLocalFile(path).toString())}" '
+                f'style="color:#7fe7ff;">Открыть файл</a></div>'
+            )
+
+        if kind == "photo" and path:
+            image = QImage(path)
+            if not image.isNull():
+                max_width = max(240, min(460, self.log_view.width() - 90))
+                if image.width() > max_width:
+                    image = image.scaledToWidth(
+                        max_width, Qt.SmoothTransformation
+                    )
+                resource = f"media://photo/{abs(hash(path))}"
+                self.log_view.document().addResource(
+                    QTextDocument.ImageResource, QUrl(resource), image
+                )
+                preview = (
+                    f'<img src="{resource}" width="{image.width()}" '
+                    f'height="{image.height()}" style="border-radius:6px;">'
+                )
+            else:
+                preview = '<div style="color:#ffb86b;">Превью недоступно</div>'
+        elif kind == "video":
+            preview = (
+                '<div style="color:#b48cff;font-size:22px;margin:6px 0;">▶</div>'
+            )
+            if url:
+                link = (
+                    f'<div style="margin-top:4px;"><a href="{html.escape(url)}" '
+                    f'style="color:#7fe7ff;">Открыть в браузере</a></div>'
+                )
+
+        title = "Видео" if kind == "video" else "Изображение"
+        self.log_view.append(
+            f'<div style="margin:10px 0;padding:8px 10px;border:1px solid #20b8d855;'
+            f'border-left:3px solid #20b8d8;border-radius:6px;background:#0b1b26;">'
+            f'<div style="color:#4dffc3;font-weight:600;">{title}</div>'
+            f"{preview}{caption}{prompt_html}{link}</div>"
+        )
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    # ------------------------------------------------------------------
+    def _append_step_card(self, text: str, kind: str) -> None:
+        """Компактная карточка шага агента: вызов инструмента и его итог."""
+        body = html.escape(text)
+        if kind == "call":
+            head, _, args = text.partition(" ")
+            title = f"› {html.escape(head)}"
+            rest = (
+                f'<div style="color:#8fa8b8;font-size:10px;'
+                f'white-space:pre-wrap;overflow-wrap:break-word;">'
+                f"{html.escape(args)}</div>"
+                if args.strip()
+                else ""
+            )
+            border = "#b48cff"
+            color = "#c9b3ff"
+        else:
+            failed = "Ошибка" in text or "не удал" in text.lower()
+            mark = "✗" if failed else "✓"
+            border = "#ff6b81" if failed else "#4dffc3"
+            color = "#ffb0ba" if failed else "#9dffd8"
+            title = f"{mark} {body[:60]}"
+            rest = (
+                f'<div style="color:#8fa8b8;font-size:10px;'
+                f'white-space:pre-wrap;overflow-wrap:break-word;">{body}</div>'
+                if len(text) > 60
+                else ""
+            )
+        self.log_view.append(
+            f'<div style="margin:3px 0 3px 10px;padding:3px 8px;'
+            f'border-left:2px solid {border};background:#08151f;border-radius:3px;">'
+            f'<div style="color:{color};font-size:11px;font-weight:600;">'
+            f"{title}</div>{rest}</div>"
         )
         bar = self.log_view.verticalScrollBar()
         bar.setValue(bar.maximum())

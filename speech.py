@@ -1871,6 +1871,47 @@ def _play_file_pygame(
             pass
 
 
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _split_sentences(
+    text: str, min_len: int = 10, max_len: int = 220
+) -> list[str]:
+    """Режет ответ на фразы для потоковой озвучки.
+
+    Короткие фразы склеиваются (иначе паузы между ними слышны сильнее,
+    чем экономия), длинные — режутся по запятой/пробелу.
+    """
+    parts = [p.strip() for p in _SENTENCE_SPLIT.split(text or "") if p.strip()]
+    if not parts:
+        return []
+    merged: list[str] = []
+    buffer = ""
+    for part in parts:
+        buffer = f"{buffer} {part}".strip() if buffer else part
+        if len(buffer) >= min_len:
+            merged.append(buffer)
+            buffer = ""
+    if buffer:
+        if merged and len(buffer) < min_len:
+            merged[-1] = f"{merged[-1]} {buffer}"
+        else:
+            merged.append(buffer)
+    result: list[str] = []
+    for sentence in merged:
+        while len(sentence) > max_len:
+            cut = sentence.rfind(", ", 0, max_len)
+            if cut < max_len // 2:
+                cut = sentence.rfind(" ", 0, max_len)
+            if cut <= 0:
+                cut = max_len
+            result.append(sentence[:cut].strip())
+            sentence = sentence[cut:].strip(" ,")
+        if sentence:
+            result.append(sentence)
+    return result
+
+
 class TTSManager:
     """Выбирает движок озвучки, поддерживает fallback и офлайн-аудиофайлы.
 
@@ -1982,13 +2023,76 @@ class TTSManager:
         on_amplitude: Callback | None = None,
     ) -> bool:
         text = (text or "").strip()
+        self._file_stop.set()  # отменяем предыдущую озвучку
         if not text:
             if on_end:
                 on_end()
             return False
-        self._file_stop.set()
+        self._file_stop.clear()
 
+        streaming = bool(getattr(self.settings, "tts_streaming", True))
+        sentences = _split_sentences(text) if streaming else []
+        if len(sentences) < 2:
+            self._speak_blocking(text, on_start, on_end, on_amplitude)
+            return True
+
+        threading.Thread(
+            target=self._stream_worker,
+            args=(sentences, on_start, on_end, on_amplitude),
+            daemon=True,
+            name="TTSStream",
+        ).start()
+        return True
+
+    def _stream_worker(
+        self,
+        sentences: list[str],
+        on_start: Callback | None,
+        on_end: Callback | None,
+        on_amplitude: Callback | None,
+    ) -> None:
+        """Синтезирует и проигрывает фразы по очереди: первая — сразу."""
         tried: set[str] = set()
+        last = len(sentences) - 1
+        completed = False
+        try:
+            for index, sentence in enumerate(sentences):
+                if self._file_stop.is_set():
+                    break
+                self._speak_blocking(
+                    sentence,
+                    on_start if index == 0 else None,
+                    on_end if index == last else None,
+                    on_amplitude,
+                    tried,
+                )
+                # Движки играют в своём потоке — ждём конца фразы.
+                deadline = time.monotonic() + 180.0
+                while self.is_speaking and not self._file_stop.is_set():
+                    if time.monotonic() > deadline:
+                        log.warning("TTS stream: фраза не закончилась за 180 с")
+                        return
+                    time.sleep(0.03)
+                if index == last:
+                    completed = True
+        finally:
+            # Прервали или упали — закрываем цикл один раз.
+            if not completed and on_end:
+                try:
+                    on_end()
+                except Exception:
+                    log.debug("TTS on_end failed", exc_info=True)
+
+    def _speak_blocking(
+        self,
+        text: str,
+        on_start: Callback | None,
+        on_end: Callback | None,
+        on_amplitude: Callback | None,
+        tried: set[str] | None = None,
+    ) -> None:
+        """Запускает озвучку текущим движком с fallback на следующий."""
+        tried = tried if tried is not None else set()
 
         def attempt() -> None:
             engine, name = self._pick(tried)
@@ -2014,7 +2118,6 @@ class TTSManager:
                 handle_error(exc)
 
         attempt()
-        return True
 
     def speak_offline(
         self,

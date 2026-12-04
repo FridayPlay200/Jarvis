@@ -714,6 +714,8 @@ class AIManager:
         self.tools = tools
         self.on_event = on_event or (lambda _msg: None)
         self.history: list[dict[str, Any]] = []
+        # Последний выбранный режим размышления — показывает UI.
+        self.last_mode = "auto"
         self._provider: BaseProvider | None = None
         # Отдельный провайдер для кодинга (если задана coding_model).
         self._coding_provider: BaseProvider | None = None
@@ -803,26 +805,130 @@ class AIManager:
         lowered = (text or "").lower()
         return any(marker in lowered for marker in cls._CODING_MARKERS)
 
-    def _schema_for(self, provider: BaseProvider) -> list[dict[str, Any]]:
-        """Схема инструментов под тип провайдера.
+    def _schema_for(
+        self,
+        provider: BaseProvider,
+        query: str = "",
+        mode: str = "deep",
+    ) -> list[dict[str, Any]]:
+        """Схема инструментов под провайдера, запрос и режим размышления.
 
-        Для ЛОКАЛЬНЫХ моделей: только ядро (10 инструментов из 28).
-        Причина: полная схема = 3000 токенов = 97 секунд prefill на CPU.
-        Ядро = 900 токенов = 30 секунд. 7B-модель плохо использует больше 10
-        инструментов и путается.
+        Для ЛОКАЛЬНЫХ моделей полная схема из 151 инструмента = 40 000+ токенов
+        = минуты префилла. Роутер берёт 8 самых релевантных под конкретный
+        запрос: доступ ко всем функциям сохраняется, контекст остаётся маленьким.
         """
-        if provider.provider_id == "localgguf":
-            return self._local_tool_schema()
-        if provider.kind == "anthropic":
-            return self.tools.anthropic_schema()
-        return self.tools.openai_schema()
+        limit = max(4, int(self.settings.tool_router_limit or 8))
 
+        def wrap(schemas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return schemas
+
+        if provider.provider_id == "localgguf":
+            # Ядро + то, что подобрал роутер. Ядро нужно всегда: локальные
+            # 7B-модели путаются в большом списке и вызов должны видеть рядом.
+            core = self._local_tool_schema()
+            if query:
+                extra = [
+                    s for s in self.tools.schemas_for_query(query, limit)
+                    if s["function"]["name"] not in {c["function"]["name"] for c in core}
+                ]
+                return core + extra[: max(0, limit - 3)]
+            return core
+
+        if provider.kind == "anthropic":
+            full = self.tools.anthropic_schema()
+            if not query:
+                return full
+            wanted = {
+                s["function"]["name"]
+                for s in self.tools.schemas_for_query(query, max(limit * 2, 20))
+            }
+            wanted.add("search_tools")
+            picked = [t for t in full if t["name"] in wanted]
+            return picked or full
+        if not query:
+            return self.tools.openai_schema()
+        return wrap(self.tools.schemas_for_query(query, max(limit * 2, 20)))
+
+    # --- режимы размышления ---------------------------------------------
+    _FAST_WORDS = (
+        "открой", "закрой", "запусти", "заверши", "убей", "громче", "тише",
+        "выключи звук", "включи звук", "который час", "сколько времени",
+        "какое сегодня", "какая дата", "новая вкладка", "переключ",
+        "сверни", "разверни", "свернуть", "спятить", "усни", "сон",
+        "скриншот", "сфоткай экран", "стоп", "пауза", "продолжай",
+        "открой youtube", "включи музыку", "паузу", "дальше", "назад",
+        "ярче", "темнее", "громкость",
+    )
+    _IMAGE_WORDS = (
+        "нарисуй", "нарисовать", "изобрази", "сгенерируй картинку",
+        "создай изображение", "сделай картинку", "сгенерируй фото",
+        "напиши промпт для картинки", "аватарку", "обложку", "логотип",
+        "wallpaper", "обои",
+    )
+    _DEEP_WORDS = (
+        "напиши код", "напиши программу", "исправь", "отлад", "дебаг",
+        "оптимиз", "спроектируй", "архитектур", "рефактор", "почему не работает",
+        "сравни", "проанализируй", "найди ошибку", "напиши тест", "скрипт для",
+        "автоматизируй", "настрой", "установи", "сделай так чтобы",
+        "сгенерируй видео", "сделай видео", "видео ролик",
+        "пошагово", "план ", "составь план", "подготовь", "отчёт",
+    )
+
+    def _detect_mode(self, text: str) -> str:
+        """fast | image | deep — по скорости ответа и нужной глубине.
+
+        Намеренно дёшево: подстроки, без ML. Причина — режим нужен ДО запроса
+        к модели, а любой классификатор здесь стоит дороже самого запроса.
+        """
+        forced = (self.settings.thinking_mode or "auto").lower()
+        if forced in {"fast", "image", "deep"}:
+            return forced
+
+        low = (text or "").lower()
+        if any(w in low for w in self._IMAGE_WORDS):
+            return "image"
+        if any(w in low for w in self._DEEP_WORDS):
+            return "deep"
+        # Короткая команда из 1-4 слов почти всегда простая.
+        if len(low.split()) <= 5 and any(w in low for w in self._FAST_WORDS):
+            return "fast"
+        if any(w in low for w in self._FAST_WORDS) and len(low) < 70:
+            return "fast"
+        # Короткая бытовая фраза («привет», «как дела», «что на экране»)
+        # не требует мощной модели.
+        if len(low.split()) <= 6 and not self._looks_like_coding(low):
+            return "fast"
+        return "deep"
+
+    def _thinking_directive(self, mode: str) -> str:
+        """Надбавка к промпту: как глубоко модели думать над этим запросом."""
+        if mode == "fast":
+            return (
+                "Режим: мгновенная реакция. Ответь одним коротким предложением "
+                "или сразу вызови инструмент. Не рассуждай вслух."
+            )
+        if mode == "image":
+            return (
+                "Режим: генерация изображения. Не задавай уточнений — сразу "
+                "вызови generate_photo, развернув просьбу в подробный "
+                "англоязычный промпт (объект, стиль, свет, композиция)."
+            )
+        return ""
+
+    def _deep_provider(self) -> BaseProvider | None:
+        """Мощная модель для глубокого режима, если владелец её назначил."""
+        if not self.settings.coding_enabled():
+            return None
+        return self.coding_provider
+
+    # ------------------------------------------------------------------
     def _local_tool_schema(self) -> list[dict[str, Any]]:
         """Ядро инструментов для локальной модели."""
         # Только самые нужные и простые
         core = {"run_shell", "open_app", "type_text", "press_keys",
                 "mouse_action", "look_at_screen", "play_youtube",
-                "read_file", "write_file", "edit_file"}
+                "read_file", "write_file", "edit_file",
+                "generate_photo", "generate_video", "search_tools"}
         return [
             {
                 "type": "function",
@@ -970,6 +1076,56 @@ class AIManager:
                 },
             ]
         return {"role": "user", "content": content, "_image": True}
+
+    _IMAGE_MIME = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+    }
+
+    def _user_content(
+        self, text: str, files: list[str], is_anthropic: bool
+    ) -> Any:
+        """Текст пользователя + вложения: картинки блоками, прочее путями."""
+        if not files:
+            return text
+        note = "Вложения (пути): " + ", ".join(files)
+        full = f"{text}\n\n{note}"
+        blocks: list[dict[str, Any]] = []
+        if self.settings.vision_enabled and self._model_supports_vision():
+            for raw in files:
+                path = Path(raw)
+                media = self._IMAGE_MIME.get(path.suffix.lower())
+                if not media:
+                    continue
+                try:
+                    data = base64.b64encode(path.read_bytes()).decode("ascii")
+                except OSError:
+                    continue
+                if is_anthropic:
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media,
+                                "data": data,
+                            },
+                        }
+                    )
+                else:
+                    blocks.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{media};base64,{data}"},
+                        }
+                    )
+        if not blocks:
+            return full
+        return blocks + [{"type": "text", "text": full}]
 
     # Провайдеры, доступные из РФ без VPN и без платной подписки.
     # Порядок — от полностью бесплатных (без ключа) к тем, что требуют ключ.
@@ -1294,32 +1450,52 @@ class AIManager:
             )
         return ""
 
-    def ask(self, user_text: str) -> str:
-        """Отправляет запрос модели, выполняя инструменты по мере необходимости."""
+    def ask(self, user_text: str, attachments: list[str] | None = None) -> str:
+        """Отправляет запрос модели, выполняя инструменты по мере необходимости.
+
+        attachments — пути к прикреплённым файлам. Картинки уходят в модель
+        как изображения (если она умеет видеть), остальные файлы — как список
+        путей: агент прочитает их сам нужным инструментом.
+        """
         user_text = (user_text or "").strip()
         if not user_text:
             return "Я вас не расслышал, сэр."
+        files = [str(p) for p in (attachments or []) if str(p).strip()]
 
         provider = self.provider
         self._cancelled.clear()
+
+        # Режим размышления подбирается ДО запроса: он решает, сколько
+        # инструментов класть в контекст и нужна ли мощная модель.
+        mode = self._detect_mode(user_text)
+        self.last_mode = mode
 
         # Автопереключение провайдеров отключено по просьбе владельца:
         # Карл работает ровно той моделью, которую выбрал сам пользователь.
         # Отдельная модель для кодинга: если задана и задача похожа на
         # программирование — сразу работаем ею.
         coding_provider = self.coding_provider
-        if coding_provider is not None and self._looks_like_coding(user_text):
+        if coding_provider is not None and (
+            self._looks_like_coding(user_text) or mode == "deep"
+        ):
             provider = coding_provider
-            self._emit(f"Кодинг-модель: {provider.model}")
+            self._emit(f"Глубокая модель: {provider.model}")
+        elif mode == "fast":
+            self._emit("Быстрый режим")
 
         is_anthropic = provider.kind == "anthropic"
-        tool_schema = self._schema_for(provider)
+        tool_schema = self._schema_for(provider, user_text, mode)
+
+        system_prompt = self._system_prompt()
+        directive = self._thinking_directive(mode)
+        if directive:
+            system_prompt = system_prompt + "\n" + directive
 
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._system_prompt()}
+            {"role": "system", "content": system_prompt}
         ]
         messages.extend(self.history)
-        messages.append({"role": "user", "content": user_text})
+        messages.append({"role": "user", "content": self._user_content(user_text, files, is_anthropic)})
 
         # 0 (или меньше) = без лимита: агент работает, пока не закончит задачу
         # или пока владелец не скажет «стоп».
@@ -1422,8 +1598,17 @@ class AIManager:
                 ):
                     provider = coding_provider
                     is_anthropic = provider.kind == "anthropic"
-                    tool_schema = self._schema_for(provider)
-                    self._emit(f"Переключаюсь на кодинг-модель: {provider.model}")
+                    # Схема не должна сужаться: модель уже работает этими
+                    # инструментами и вызовет их снова на следующем шаге.
+                    fresh = self._schema_for(provider, user_text, mode)
+                    if not is_anthropic:
+                        have = {s["function"]["name"] for s in tool_schema}
+                        merged = list(tool_schema) + [
+                            s for s in fresh
+                            if s["function"]["name"] not in have
+                        ]
+                        tool_schema = merged
+                    self._emit(f"Переключаюсь на глубокую модель: {provider.model}")
                 self._emit(f"Инструмент: {name} {json.dumps(args, ensure_ascii=False)[:200]}")
                 result = self.tools.execute(name, args)
                 done_actions.append(name)

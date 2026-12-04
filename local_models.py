@@ -1106,6 +1106,348 @@ def check_catalog() -> list[str]:
     return problems
 
 
+# ---------------------------------------------------------------------------
+# Каталог локальных моделей генерации фото/видео
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MediaModelSpec:
+    """Описание модели генерации (фото/видео) для скачивания и запуска."""
+
+    key: str
+    title: str
+    kind: str  # "photo" | "video"
+    repo: str
+    engine: str  # "diffusers" | "comfyui"
+    size_gb: float
+    vram_gb: float  # минимальная VRAM для комфортной работы
+    note: str = ""
+    default_steps: int = 25
+    default_cfg: float = 7.0
+    default_width: int = 1024
+    default_height: int = 1024
+    default_fps: int = 0  # 0 = не применимо (фото)
+    default_duration: int = 0  # 0 = не применимо (фото)
+
+    def fit(self, hw: Hardware) -> tuple[bool, str]:
+        """Подходит ли модель под это железо и почему."""
+        if hw.cuda_available:
+            if self.vram_gb <= hw.vram_gb:
+                return True, "вся модель в видеопамяти — оптимальная скорость"
+            elif self.size_gb <= hw.ram_gb * 0.6:
+                return True, "часть в RAM — будет медленнее, но работать будет"
+            else:
+                return False, f"нужно ~{self.vram_gb:.0f} ГБ VRAM, есть {hw.vram_gb:.0f} ГБ"
+        else:
+            if self.size_gb <= hw.ram_gb * 0.5:
+                return True, "только CPU — очень медленно (часы на видео)"
+            else:
+                return False, f"нужно ~{self.size_gb:.0f} ГБ RAM, есть {hw.ram_gb:.0f} ГБ"
+
+    @property
+    def badges(self) -> str:
+        parts = [f"{'📷 Фото' if self.kind == 'photo' else '🎬 Видео'}"]
+        if self.vram_gb <= 8:
+            parts.append("🟢 до 8 ГБ")
+        elif self.vram_gb <= 16:
+            parts.append("🟡 до 16 ГБ")
+        else:
+            parts.append("🔴 24+ ГБ")
+        return " · ".join(parts)
+
+
+CATALOG_MEDIA: list[MediaModelSpec] = [
+    # --- ГЕНЕРАЦИЯ ФОТО ---
+    MediaModelSpec(
+        key="flux_schnell",
+        title="Flux.1 Schnell · быстрый",
+        kind="photo",
+        repo="black-forest-labs/FLUX.1-schnell",
+        engine="diffusers",
+        size_gb=24.0,
+        vram_gb=12.0,
+        note="4 шага генерации, лучшее качество среди открытых.",
+        default_steps=4,
+        default_cfg=1.0,
+    ),
+    MediaModelSpec(
+        key="flux_dev",
+        title="Flux.1 Dev · качество",
+        kind="photo",
+        repo="black-forest-labs/FLUX.1-dev",
+        engine="diffusers",
+        size_gb=24.0,
+        vram_gb=16.0,
+        note="Медленнее Schnell, но детальнее. Нужен запрос доступа на HF.",
+        default_steps=28,
+        default_cfg=3.5,
+    ),
+    MediaModelSpec(
+        key="sdxl_base",
+        title="Stable Diffusion XL 1.0",
+        kind="photo",
+        repo="stabilityai/stable-diffusion-xl-base-1.0",
+        engine="diffusers",
+        size_gb=7.0,
+        vram_gb=8.0,
+        note="Золотой стандарт: много LoRA, плагинов, примеров.",
+    ),
+    MediaModelSpec(
+        key="sd15",
+        title="Stable Diffusion 1.5",
+        kind="photo",
+        repo="runwayml/stable-diffusion-v1-5",
+        engine="diffusers",
+        size_gb=4.0,
+        vram_gb=4.0,
+        note="Лёгкая, быстрая, работает даже на CPU. Много стилей.",
+        default_steps=20,
+    ),
+    MediaModelSpec(
+        key="sd35_medium",
+        title="Stable Diffusion 3.5 Medium",
+        kind="photo",
+        repo="stabilityai/stable-diffusion-3.5-medium",
+        engine="diffusers",
+        size_gb=12.0,
+        vram_gb=10.0,
+        note="Новая архитектура MMDiT: лучше текст на картинках.",
+    ),
+    # --- ГЕНЕРАЦИЯ ВИДЕО ---
+    MediaModelSpec(
+        key="wan_21_1_3b",
+        title="Wan 2.1 · 1.3B текст→видео",
+        kind="video",
+        repo="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+        engine="diffusers",
+        size_gb=17.0,
+        vram_gb=12.0,
+        note="5 сек @ 24 fps. Лучшее открытое видео.",
+        default_fps=24,
+        default_duration=5,
+    ),
+    MediaModelSpec(
+        key="cogvideox_2b",
+        title="CogVideoX-2B · текст→видео",
+        kind="video",
+        repo="THUDM/CogVideoX-2b",
+        engine="diffusers",
+        size_gb=14.0,
+        vram_gb=16.0,
+        note="6 сек @ 8 fps. Хорошая физика движения.",
+        default_fps=8,
+        default_duration=6,
+    ),
+    MediaModelSpec(
+        key="ltx_video",
+        title="LTX-Video 0.9.1 · быстрый",
+        kind="video",
+        repo="Lightricks/LTX-Video",
+        engine="diffusers",
+        size_gb=6.0,
+        vram_gb=8.0,
+        note="Генерирует быстрее, чем смотрят. Реалтайм-качество.",
+        default_fps=25,
+        default_duration=4,
+    ),
+]
+
+
+# ---------------------------------------------------------------------------
+# Мульти-запуск: несколько моделей одновременно (ServerPool)
+# ---------------------------------------------------------------------------
+
+
+class ServerPool:
+    """Пул локальных llama-server + генераторов: мультимодельность как в LM Studio.
+
+    Позволяет держать в памяти несколько моделей одновременно (текстовую, vision,
+    кодинг-модель, генератор фото) и быстро переключаться между ними без
+    перезагрузки.
+    """
+
+    def __init__(self) -> None:
+        self._text: dict[str, LocalServer] = {}  # {model_path: LocalServer}
+        self._media: dict[str, Any] = {}  # {model_key: MediaGenerator | None}
+        self._lock = threading.Lock()
+
+    # --- Текстовые серверы ---
+    def add_text(self, model_path: str | Path, server: LocalServer) -> None:
+        path = str(Path(model_path).resolve())
+        with self._lock:
+            self._text[path] = server
+
+    def remove_text(self, model_path: str | Path, stop: bool = True) -> bool:
+        path = str(Path(model_path).resolve())
+        with self._lock:
+            srv = self._text.pop(path, None)
+        if srv is not None and stop:
+            try:
+                srv.stop()
+            except Exception:
+                pass
+        return srv is not None
+
+    def get_text(self, model_path: str | Path) -> LocalServer | None:
+        path = str(Path(model_path).resolve())
+        with self._lock:
+            return self._text.get(path)
+
+    def running_text(self) -> list[dict[str, Any]]:
+        """Список запущенных текстовых серверов для UI."""
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for path, srv in self._text.items():
+                alive = srv.running()
+                pid = srv.process.pid if alive and srv.process else 0
+                out.append({
+                    "type": "text",
+                    "path": path,
+                    "name": Path(path).name,
+                    "alive": alive,
+                    "pid": pid,
+                    "url": srv.base_url if alive else "",
+                    "gpu": srv.gpu_active,
+                })
+        return out
+
+    # --- Медиа-генераторы ---
+    def add_media(self, key: str, generator: Any) -> None:
+        with self._lock:
+            self._media[key] = generator
+
+    def remove_media(self, key: str) -> bool:
+        with self._lock:
+            return self._media.pop(key, None) is not None
+
+    def get_media(self, key: str) -> Any:
+        with self._lock:
+            return self._media.get(key)
+
+    def running_media(self) -> list[dict[str, Any]]:
+        """Список загруженных генераторов для UI."""
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for key, gen in self._media.items():
+                out.append({
+                    "type": "media",
+                    "key": key,
+                    "alive": gen is not None,
+                    "loaded": getattr(gen, "_loaded", False),
+                })
+        return out
+
+    # --- Память ---
+    def memory_stats(self) -> dict[str, float]:
+        """Суммарное потребление RAM и VRAM всеми запущенными серверами."""
+        ram_gb = 0.0
+        vram_gb = 0.0
+        try:
+            import psutil
+        except ImportError:
+            return {"ram_gb": 0.0, "vram_gb": 0.0}
+        with self._lock:
+            for srv in self._text.values():
+                if srv.process is None:
+                    continue
+                try:
+                    if srv.process.poll() is not None:
+                        continue
+                    proc = psutil.Process(srv.process.pid)
+                    mem = proc.memory_info()
+                    ram_gb += mem.rss / 1024**3
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+        # VRAM: суммируем по всем процессам с llama-server
+        try:
+            import subprocess
+
+            exe = shutil.which("nvidia-smi")
+            if exe:
+                out = subprocess.run(
+                    [exe, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=8,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                ).stdout.strip()
+                for line in out.splitlines():
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) >= 2:
+                        try:
+                            vram_gb += float(parts[1]) / 1024.0
+                        except ValueError:
+                            pass
+        except Exception:
+            pass
+        return {"ram_gb": round(ram_gb, 2), "vram_gb": round(vram_gb, 2)}
+
+    def list_all(self) -> list[dict[str, Any]]:
+        """Все запущенные модели (текст + медиа) для панели UI."""
+        return self.running_text() + self.running_media()
+
+    def stop_all(self) -> None:
+        with self._lock:
+            for srv in self._text.values():
+                try:
+                    srv.stop()
+                except Exception:
+                    pass
+            self._text.clear()
+            self._media.clear()
+
+
+_pool: ServerPool | None = None
+
+
+def get_pool() -> ServerPool:
+    """Один пул на приложение."""
+    global _pool
+    if _pool is None:
+        _pool = ServerPool()
+    return _pool
+
+
+def download_media_model(
+    spec: MediaModelSpec,
+    cache_dir: str | Path | None = None,
+    on_progress: Progress | None = None,
+    cancel: threading.Event | None = None,
+) -> str:
+    """Скачивает модель генерации через huggingface_hub.
+
+    Возвращает путь к локальной папке модели.
+    """
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        raise RuntimeError(
+            "Нужен пакет huggingface_hub: pip install huggingface_hub"
+        )
+    dest = Path(cache_dir) if cache_dir else runtime_dir().parent.parent / "models" / "media"
+    dest.mkdir(parents=True, exist_ok=True)
+    if on_progress:
+        on_progress("Скачивание модели", 0.1, spec.repo)
+    try:
+        path = snapshot_download(
+            repo_id=spec.repo,
+            cache_dir=str(dest),
+            local_dir_use_symlinks=False,
+            resume_download=True,
+        )
+    except Exception as exc:
+        if "401" in str(exc) or "gated" in str(exc).lower():
+            raise RuntimeError(
+                f"Модель {spec.repo} требует доступа. "
+                f"Зайдите на https://huggingface.co/{spec.repo} и запросите доступ "
+                f"(Flux Dev и некоторые другие — gated-модели). "
+                f"Затем hf auth login."
+            ) from exc
+        raise
+    if on_progress:
+        on_progress("Готово", 1.0, str(path))
+    return str(path)
+
+
 if __name__ == "__main__":
     issues = check_catalog()
     for line in issues:

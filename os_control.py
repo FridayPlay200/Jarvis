@@ -35,6 +35,29 @@ import psutil
 
 from config import APP_DIR, SCRIPTS_DIR, SCREENSHOTS_DIR, Settings
 
+# Расширенный арсенал (~100 инструментов) живёт в отдельных модулях:
+# os_control.py с 127 методами стал бы нечитаемым.
+try:
+    import tools_files
+except ImportError as _exc:  # pragma: no cover - модуль всегда рядом
+    tools_files = None
+    log.warning("tools_files не подключён: %s", _exc)
+try:
+    import tools_system
+except ImportError as _exc:  # pragma: no cover
+    tools_system = None
+    log.warning("tools_system не подключён: %s", _exc)
+try:
+    import tools_windows
+except ImportError as _exc:  # pragma: no cover
+    tools_windows = None
+    log.warning("tools_windows не подключён: %s", _exc)
+try:
+    import tool_router
+except ImportError as _exc:  # pragma: no cover
+    tool_router = None
+    log.warning("tool_router не подключён: %s", _exc)
+
 log = logging.getLogger(__name__)
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -431,6 +454,7 @@ class ToolRegistry:
         self.on_artifact = on_artifact
         self.cursor_animator = cursor_animator
         self._tools: dict[str, Tool] = {}
+        self._media_generator = None
         self._register_builtin()
 
     # ------------------------------------------------------------------
@@ -500,6 +524,23 @@ class ToolRegistry:
             }
             for tool in self._tools.values()
         ]
+
+    def schemas_for_query(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        """Динамический подбор инструментов по запросу (Semantic Router)."""
+        if tool_router is not None:
+            return tool_router.schemas_for_query(query, self, limit)
+        return self.openai_schema()[:limit]
+
+    def _search_tools(self, query: str, limit: int = 5) -> str:
+        """Мета-инструмент: поиск по описаниям."""
+        if tool_router is not None:
+            return tool_router.search_tools(query, self, limit)
+        # Fallback: простой поиск по именам.
+        norm = query.lower().replace(" ", "")
+        hits = [t for t in self._tools.values() if norm in t.name or norm in t.description.lower()]
+        if not hits:
+            return "Инструменты не найдены."
+        return "\n".join(f"  • {t.name}: {t.description[:100]}" for t in hits[:limit])
 
     # ------------------------------------------------------------------
     # Выполнение
@@ -898,6 +939,67 @@ class ToolRegistry:
                 "required": ["action"],
             },
             self.tool_system_power,
+        )
+        # ---- Расширенные инструменты из внешних модулей (~100 инструментов) ----
+        if tools_files is not None:
+            tools_files.register_all(self)
+        if tools_system is not None:
+            tools_system.register_all(self)
+
+        # ---- Мета-инструменты: роутер и поиск ----
+        self.register(
+            "search_tools",
+            "Мета-инструмент: ищет нужные инструменты по описаниям (если роутер не угадал).",
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Что нужно сделать"},
+                    "limit": {"type": "integer", "default": 5},
+                },
+                "required": ["query"],
+            },
+            lambda query, limit=5: self._search_tools(str(query), int(limit or 5)),
+        )
+
+        # ---- Генерация фото и видео ----
+        self.register(
+            "generate_photo",
+            "Генерирует изображение по текстовому описанию и показывает его в чате. "
+            "Используй при просьбах «нарисуй», «сгенерируй картинку», «покажи как выглядит».",
+            {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Описание картинки (английский точнее)"},
+                    "width": {"type": "integer", "default": 0, "description": "0 = из настроек"},
+                    "height": {"type": "integer", "default": 0},
+                    "negative": {"type": "string", "default": ""},
+                },
+                "required": ["prompt"],
+            },
+            lambda prompt, width=0, height=0, negative="": self.tool_generate_photo(
+                str(prompt), int(width or 0), int(height or 0), str(negative or "")
+            ),
+        )
+        self.register(
+            "generate_video",
+            "Генерирует короткий видеоролик по описанию. Долго: 30-300 секунд.",
+            {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "duration": {"type": "integer", "default": 0, "description": "Секунды, 0 = из настроек"},
+                },
+                "required": ["prompt"],
+            },
+            lambda prompt, duration=0: self.tool_generate_video(
+                str(prompt), int(duration or 0)
+            ),
+        )
+        self.register(
+            "list_media_models",
+            "Список доступных моделей генерации фото/видео и текущий провайдер.",
+            {"type": "object", "properties": {"kind": {"type": "string", "default": ""}}},
+            lambda kind="": self.tool_list_media_models(str(kind or "")),
         )
 
     # ------------------------------------------------------------------
@@ -1593,3 +1695,129 @@ class ToolRegistry:
             if action == "lock":
                 return _run("loginctl lock-session", timeout=15)
         return f"Действие '{action}' не поддерживается на этой ОС."
+
+    # --- генерация фото и видео ----------------------------------------
+    def _media_gen(self):
+        """Лениво собирает MediaGenerator из текущих настроек."""
+        if getattr(self, "_media_generator", None) is not None:
+            return self._media_generator
+        try:
+            import media_gen
+        except ImportError as exc:
+            raise RuntimeError(f"media_gen недоступен: {exc}") from exc
+        st = self.settings
+        ms = media_gen.MediaSettings(
+            output_dir=str(st.media_output_dir or (APP_DIR / "models")),
+            photo_provider=st.photo_provider,
+            photo_model=st.photo_model,
+            photo_width=st.photo_width,
+            photo_height=st.photo_height,
+            photo_steps=st.photo_steps,
+            photo_cfg=st.photo_cfg,
+            video_provider=st.video_provider,
+            video_model=st.video_model,
+            video_width=st.video_width,
+            video_height=st.video_height,
+            video_fps=st.video_fps,
+            video_duration=st.video_duration,
+            comfyui_url=st.comfyui_url,
+        )
+        self._media_generator = media_gen.MediaGenerator(ms, st.api_keys)
+        return self._media_generator
+
+    def tool_generate_photo(
+        self, prompt: str, width: int = 0, height: int = 0, negative: str = ""
+    ) -> str:
+        if not prompt.strip():
+            return "Опишите, что нарисовать."
+        try:
+            gen = self._media_gen()
+        except RuntimeError as exc:
+            return str(exc)
+        self.on_event("Генерирую изображение...")
+        result = gen.generate_photo(
+            prompt,
+            negative_prompt=negative,
+            width=width or None,
+            height=height or None,
+            progress=lambda stage, ratio, details: self.on_event(f"{stage} {details}"),
+        )
+        if not result.success:
+            return f"Генерация не удалась: {result.error}"
+        # Карточка медиа в чате: UI покажет превью по клику.
+        if self.on_artifact:
+            try:
+                self.on_artifact({
+                    "action": "media",
+                    "kind": "photo",
+                    "path": result.file_path,
+                    "url": result.url or "",
+                    "provider": result.provider,
+                    "model": result.model,
+                    "width": result.width,
+                    "height": result.height,
+                    "prompt": prompt[:300],
+                })
+            except Exception:
+                log.exception("media artifact callback failed")
+        return (
+            f"Готово, сэр. Изображение создано ({result.provider}/{result.model}, "
+            f"{result.width}x{result.height}) и показано в чате: {result.file_path}"
+        )
+
+    def tool_generate_video(self, prompt: str, duration: int = 0) -> str:
+        if not prompt.strip():
+            return "Опишите, что должно быть в видео."
+        if not (self.settings.video_provider or "").strip():
+            return (
+                "Генерация видео выключена. Включите провайдер в Настройки → "
+                "Генерация медиа (fal.ai / Replicate / ComfyUI)."
+            )
+        try:
+            gen = self._media_gen()
+        except RuntimeError as exc:
+            return str(exc)
+        self.on_event("Генерирую видео — это может занять несколько минут...")
+        result = gen.generate_video(
+            prompt,
+            duration=duration or None,
+            progress=lambda stage, ratio, details: self.on_event(f"{stage} {details}"),
+        )
+        if not result.success:
+            return f"Видео не получилось: {result.error}"
+        if self.on_artifact:
+            try:
+                self.on_artifact({
+                    "action": "media",
+                    "kind": "video",
+                    "path": result.file_path,
+                    "url": result.url or "",
+                    "provider": result.provider,
+                    "model": result.model,
+                    "prompt": prompt[:300],
+                })
+            except Exception:
+                log.exception("media artifact callback failed")
+        return (
+            f"Видео готово ({result.provider}/{result.model}) — смотрите в чате: "
+            f"{result.file_path}"
+        )
+
+    def tool_list_media_models(self, kind: str = "") -> str:
+        try:
+            gen = self._media_gen()
+        except RuntimeError as exc:
+            return str(exc)
+        rows = gen.list_models()
+        if kind:
+            rows = [m for m in rows if m.get("type") == kind]
+        lines = [
+            f"  [{m['type']}] {m['label']} — провайдер {m['provider']}"
+            f"{' (нужен API-ключ)' if m['requires_key'] else ' (бесплатно)'}"
+            for m in rows
+        ]
+        cur = (
+            f"Текущий выбор: фото={self.settings.photo_provider}, "
+            f"видео={self.settings.video_provider or 'выключено'}"
+        )
+        return cur + "\nДоступные модели:\n" + "\n".join(lines)

@@ -282,73 +282,73 @@ class OfflineCommands:
             "new_tab",
             [r"\b(открой новую вкладку|новая вкладка|создай вкладку)\b"],
             "Открываю новую вкладку, сэр.",
-            self._tool("press_keys", keys=["ctrl", "t"]),
+            self._tool("keyboard_shortcut", keys=["ctrl", "t"]),
         )
         self._add(
             "close_tab",
             [r"\b(закрой вкладку)\b"],
             "Закрываю вкладку, сэр.",
-            self._tool("press_keys", keys=["ctrl", "w"]),
+            self._tool("keyboard_shortcut", keys=["ctrl", "w"]),
         )
         self._add(
             "refresh_page",
             [r"\b(обнови страницу|перезагрузи страницу)\b"],
             "Обновляю страницу, сэр.",
-            self._tool("press_keys", keys=["f5"]),
+            self._tool("keyboard_shortcut", keys=["f5"]),
         )
         self._add(
             "copy",
             [r"\b(скопируй|копируй)\b"],
             "Копирую, сэр.",
-            self._tool("press_keys", keys=["ctrl", "c"]),
+            self._tool("keyboard_shortcut", keys=["ctrl", "c"]),
         )
         self._add(
             "paste",
             [r"\b(вставь)\b"],
             "Вставляю, сэр.",
-            self._tool("press_keys", keys=["ctrl", "v"]),
+            self._tool("keyboard_shortcut", keys=["ctrl", "v"]),
         )
         self._add(
             "select_all",
             [r"\b(выдели все|выбери всё|выделить всё)\b"],
             "Выделяю всё, сэр.",
-            self._tool("press_keys", keys=["ctrl", "a"]),
+            self._tool("keyboard_shortcut", keys=["ctrl", "a"]),
         )
         self._add(
             "save",
             [r"\b(сохрани)\b"],
             "Сохраняю, сэр.",
-            self._tool("press_keys", keys=["ctrl", "s"]),
+            self._tool("keyboard_shortcut", keys=["ctrl", "s"]),
         )
         self._add(
             "undo",
             [r"\b(отмени|верни назад)\b"],
             "Отменяю, сэр.",
-            self._tool("press_keys", keys=["ctrl", "z"]),
+            self._tool("keyboard_shortcut", keys=["ctrl", "z"]),
         )
         self._add(
             "fullscreen",
             [r"\b(полный экран)\b"],
             "Переключаю в полный экран, сэр.",
-            self._tool("press_keys", keys=["f11"]),
+            self._tool("keyboard_shortcut", keys=["f11"]),
         )
         self._add(
             "switch_window",
             [r"\b(переключи окно|следующее окно|смени окно)\b"],
             "Переключаю окно, сэр.",
-            self._tool("press_keys", keys=["alt", "tab"]),
+            self._tool("keyboard_shortcut", keys=["alt", "tab"]),
         )
         self._add(
             "scroll_down",
             [r"\b(прокрути вниз|листай вниз)\b"],
             "Прокручиваю вниз, сэр.",
-            self._tool("press_keys", keys=["pagedown"]),
+            self._tool("keyboard_shortcut", keys=["pagedown"]),
         )
         self._add(
             "scroll_up",
             [r"\b(прокрути вверх|листай вверх)\b"],
             "Прокручиваю вверх, сэр.",
-            self._tool("press_keys", keys=["pageup"]),
+            self._tool("keyboard_shortcut", keys=["pageup"]),
         )
 
         # --- вежливость -------------------------------------------------

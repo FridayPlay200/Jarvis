@@ -29,7 +29,14 @@ python -m PyInstaller ^
     --onedir ^
     --windowed ^
     --uac-admin ^
+    --icon=logo.ico ^
     --add-data "config.json;." ^
+    --add-data "logo.jpg;." ^
+    --add-data "assets;assets" ^
+    --hidden-import=pythoncom ^
+    --hidden-import=comtypes ^
+    --hidden-import=uiautomation ^
+    --collect-all playwright ^
     --exclude-module=PyQt5 ^
     --exclude-module=PyQt6 ^
     --exclude-module=PySide2 ^
@@ -42,6 +49,13 @@ python -m PyInstaller ^
     --exclude-module=notebook ^
     --exclude-module=pytest ^
     main.py
+
+:: Файлы настроек и логотипы рядом с exe
+if exist dist\JARVIS (
+    copy /y config.json dist\JARVIS\config.json >nul
+    copy /y logo.jpg dist\JARVIS\logo.jpg >nul
+    copy /y logo.ico dist\JARVIS\logo.ico >nul
+)
 
 echo.
 if exist dist\JARVIS\JARVIS.exe (
