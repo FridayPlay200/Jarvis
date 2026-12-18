@@ -334,8 +334,6 @@ Pollinations, Edge TTS, Ollama и llama.cpp работают без ключей
   </a>
 </p>
 
-> Замените `YOUR_NICK` в ссылке на свой профиль DonationAlerts.
-
 Идеи, баги и предложения — в issues репозитория.
 
 ---
