@@ -329,7 +329,7 @@ Pollinations, Edge TTS, Ollama и llama.cpp работают без ключей
 поддержать разработку:
 
 <p align="center">
-  <a href="https://www.donationalerts.com/r/YOUR_NICK">
+  <a href="[https://www.donationalerts.com/r/YOUR_NICK](https://www.donationalerts.com/r/fridayplay__200)">
     <img alt="DonationAlerts" src="https://img.shields.io/badge/DonationAlerts-поддержать%20проект-ff5f5f?logo=buymeacoffee&logoColor=white">
   </a>
 </p>
